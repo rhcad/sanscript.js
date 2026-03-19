@@ -16,6 +16,8 @@ function exportSanscriptSingleton (global, schemes, devanagariVowelToMarks) {
         "skip_sgml"            : false,
         "syncope"              : false,
         "preferred_alternates" : {},
+        "split_aksara"         : false,
+        "move_consonant"       : false,
     };
 
     const DETECTION_PATTERNS = {
@@ -60,7 +62,7 @@ function exportSanscriptSingleton (global, schemes, devanagariVowelToMarks) {
             'G[yr]|(\\W|^)G'].join('')),
 
         // Match on Velthuis-only characters
-        RE_VELTHUIS_ONLY : /\.[mhnrlntds]|"n|~s/,
+        RE_VELTHUIS_ONLY : /\.[mhnrltds]|"n|~s/,
 
     };
 
@@ -86,7 +88,7 @@ function exportSanscriptSingleton (global, schemes, devanagariVowelToMarks) {
         // Brahmic schemes are all within a specific range of code points.
         for (let i = 0; i < text.length; i++) {
             const L = text[i];
-            const code = L.charCodeAt(L);
+            const code = L.charCodeAt(0);
             if (code >= DETECTION_PATTERNS.BRAHMIC_FIRST_CODE_POINT && code <= DETECTION_PATTERNS.BRAHMIC_LAST_CODE_POINT) {
                 for (let j = 0; j < BLOCKS.length; j++) {
                     const block = BLOCKS[j];
@@ -182,7 +184,7 @@ function exportSanscriptSingleton (global, schemes, devanagariVowelToMarks) {
         if (!("vowel_marks" in scheme)) {
             scheme.vowel_marks = {};
             for (const [key, value] of Object.entries(scheme.vowels)) {
-                if (key != "अ") {
+                if (key !== "अ") {
                     scheme.vowel_marks[devanagariVowelToMarks[key]] = value;
                 }
             }
@@ -241,7 +243,7 @@ function exportSanscriptSingleton (global, schemes, devanagariVowelToMarks) {
      * @param to       output scheme
      * @param options  scheme options
      */
-    const makeMap = function (from, to, _options) {
+    const makeMap = function (from, to, options) {
         const consonants = {};
         const fromScheme = Sanscript.schemes[from];
         const letters = {};
@@ -269,7 +271,7 @@ function exportSanscriptSingleton (global, schemes, devanagariVowelToMarks) {
                 if (T === undefined) {
                     continue;
                 }
-                if (T == "" && !["virama", "zwj", "skip"].includes(group)) {
+                if (T === "" && !["virama", "zwj", "skip"].includes(group)) {
                     T = F;
                 }
                 const alts = alternates[F] || [];
@@ -462,7 +464,7 @@ function exportSanscriptSingleton (global, schemes, devanagariVowelToMarks) {
      * @param options  transliteration options
      * @return         the finished string
      */
-    const transliterateBrahmic = function (data, map, _options) {
+    const transliterateBrahmic = function (data, map, options) {
         const buf = [];
         const consonants = map.consonants;
         const letters = map.letters;
@@ -528,16 +530,171 @@ function exportSanscriptSingleton (global, schemes, devanagariVowelToMarks) {
         return buf.join("");
     };
 
+    // Normalize iast avagraha (ऽ) characters
+    const RE_OTHER_AVAGRAHA = /[‘’]/g;
+    // Remove ligature characters for devanagari
+    const RE_REMOVE_LIGATURE = /[()-]/g;
+    // Convert punctuations to '.' for devanagari
+    const RE_ALTERNATE_PUNC = /(^|[^#\\])[,?!:]/g;
+    // Keep dot ('1.2' or '||1.2||' form) in devanagari charter numbers
+    const RE_REMAIN_NUM_DOT = /\d\.\d/g;
+
+    // Match on IAST vowel character for aksara(syllable)
+    // Anusvāra and visarga share the same syllable as the preceding vowel
+    const RE_AKSARA_VOWEL = /[aiuāīūṛṝḷḹáíúeēèoōò]+[ṃḥ]?/i;
+
+    // Match on the aksara which ends with vowel character
+    const RE_END_VOWEL = /[aiuāīūṛṝḷḹáíúeēèoōò]$/i;
+    // Match characters that belong to the same syllable or number
+    const RE_AKSARA_PUNC_NUM = /\s+|[▷,?!:_]|\|+\d[|\d.-]*|\|+|\d[\d.-]*|[\u4e00-\u9fa5]+|[\uFF01-\uFF5E\u3000-\u303F()♪]+/g;
+    // Match on IAST characters in a consonant
+    const RE_CONSONANT2 = /kṣ|jñ|ll|[kgcjṭḍtdpb]h?|[ṅñṇnmyrlvśṣsh]/gi;
+    const RE_CONSONANT1 = /[kgcjṭḍtdpbṅñṇnmyrlvśṣsh]/i;
+    // Match in getAksaraType
+    const RE_AKSARA_TYPE_NUM = /[\d०-९]/;
+    const RE_AKSARA_TYPE_PUNC = /^[♪(),.?!:|।॥]/;
+    const RE_AKSARA_CONS_HELP = [/[\t'-]/g, /^\t+/, /kṣ|jñ|ll/];
+    const RE_AKSARA_HZ_PUNC = /[\uFF01-\uFF5E\u3000-\u303F]/;
+    const RE_AKSARA_HZ = /[\u4e00-\u9fa5]/;
+
+    // If audio mark after number or punctuation, then keep them together
+    const RE_PUNC_AUDIO_TOGETHER = /(\|+\d[\d.-]*\|+|[|,?!:]+)▷/g;
+    // Match on audio mark and audio number
+    const RE_AUDIO_WITH_NUM = /▷\d+[a-z]?|▷\d*/g;
+    // Match on space between audio mark and ligature character
+    const RE_AUDIO_SPACE_DASH = /▷\s+-/g;
+
+    /**
+     * Detect the consonant sy[i] is at end or not
+     * @param {string[]} sy     syllables
+     * @param {number} i        index of the consonant char
+     * @returns {boolean}
+     */
+    const isConsonantAtEnd = function (sy, i) {
+        return i === sy.length - 1 ||
+            RE_AKSARA_TYPE_NUM.test(sy[i + 1]) ||
+            RE_AKSARA_TYPE_PUNC.test(sy[i + 1]) ||
+            sy[i + 1] === '▷' && i + 2 === sy.length ||
+            sy[i + 1] === '▷' && i + 2 < sy.length && isConsonantAtEnd(sy, i + 1);
+    };
+
+    /*
+     * Split an iast word into aksara texts
+     *
+     * @param data {string}     iast word string
+     * @return {string[]}       each text is aksara, punctuation or number
+     */
+    Sanscript.splitAksara = function (data) {
+        const items = [];
+        const split = (str) => {
+            while (str) {
+                const vowelIndex = str.search(RE_AKSARA_VOWEL);
+                if (vowelIndex < 0) {
+                    items.push(str); // consonant
+                    break;
+                }
+                str.replace(RE_AKSARA_VOWEL, function (vowel) {
+                    const syllable = str.substring(0, vowelIndex + vowel.length);
+                    items.push(syllable); // has vowel
+                    str = str.substring(vowelIndex + vowel.length);
+                    return ''; // not used
+                });
+            }
+        };
+        let idx = 0;
+
+        data.split(RE_AKSARA_PUNC_NUM).forEach((sentence) => {
+            split(sentence);
+            idx += sentence.length;
+
+            let punc = data[idx];
+            if (punc) { // Add punctuation or number (eg: ||3||  1.2)
+                if (/[|\d\s\u4e00-\u9fa5\uFF01-\uFF5E\u3000-\u303F]/.test(data[idx++])) {
+                    const re = punc === '|' ? /[|\d.-]/ : RE_AKSARA_TYPE_NUM.test(punc) ? /[\d.-]/
+                      : /\s/.test(punc) ? /\s/ : RE_AKSARA_HZ.test(punc) ? RE_AKSARA_HZ : RE_AKSARA_HZ_PUNC;
+                    while (re.test(data[idx])) {
+                        punc += data[idx++];
+                    }
+                }
+                items.push(punc);
+            }
+        });
+
+        return items;
+    };
+
+    /**
+     * Get item type of splitAksara result
+     *
+     * @param {string} text   result item from splitAksara, such as 'am', 'Pu\tnā'
+     * @returns {string}      'p': punctuation, 'n': number, 'u': audio marker, 'z': chinese
+     *      aksara:  '0': no consonant, '1': consonant, '2': consonant cluster
+     *               '4': only vowel, '5': consonant + vowel, '6': consonants + vowel
+     */
+    Sanscript.getAksaraType = function (text) {
+        if (!text || text[0] === ' ') return ' ';
+        if (text.indexOf('\t') >= 0) { // an aksara
+            return text.split('\t').map(Sanscript.getAksaraType).join('');
+        }
+        if (text[0] === '▷') return 'u';
+        if (RE_AKSARA_TYPE_NUM.test(text)) return 'n';
+        if (RE_AKSARA_TYPE_PUNC.test(text)) return 'p';
+        if (RE_AKSARA_HZ_PUNC.test(text)) return 'p';
+        if (RE_AKSARA_HZ.test(text)) return 'z';
+
+        const hasVowel = RE_AKSARA_VOWEL.test(text);
+        const con = text.replace(RE_AKSARA_CONS_HELP[0], '')
+            .replace(RE_AKSARA_CONS_HELP[2], '\t')
+            .replace(RE_CONSONANT2, '\t')
+            .replace(RE_CONSONANT1, '\t');
+        const n = (RE_AKSARA_CONS_HELP[1].exec(con) || [''])[0].length; // count of consonants at head
+        return `${(hasVowel ? 4 : 0) + (n > 1 ? 2 : n)}`;
+    };
+
+    /**
+     * Extract audio numbers from iast string
+     *
+     * @param audios {string[]} audio numbers for each '▷' marker in data
+     * @param text {string}     the input iast string with '▷' character
+     * @returns {string} iast string without audio numbers
+     */
+    Sanscript.pickAudioNumbers = function (audios, text) {
+        let idx = 0;
+        text.split(RE_AUDIO_WITH_NUM).forEach((seg) => {
+            idx += seg.length;
+            if (text[idx]) { // ▷
+                const re = /\d/.test(text[++idx]) && /[\da-z]/;
+                let num = re ? text[idx++] : '';
+                while (re && re.test(text[idx] || '')) {
+                    num += text[idx++];
+                }
+                audios.push(num);
+            }
+        });
+        return text.replace(RE_AUDIO_WITH_NUM, '▷');
+    };
+
+    /**
+     * Refill audio numbers
+     *
+     * @param audios {string[]} last result of pickAudioNumbers
+     * @param index {number}    start index of audios
+     * @param text {string} string with '▷' marker
+     */
+    Sanscript.refillAudioNumbers = function (audios, index, text) {
+        return text.replace(/▷/g, (s) => s + (audios[index++] || ''));
+    };
+
     /**
      * Transliterate from one script to another.
      *
-     * @param data     the string to transliterate
-     * @param from     the source script
-     * @param to       the destination script
-     * @param options  transliteration options
-     * @return         the finished string
+     * @param {string} data       the string to transliterate
+     * @param {string} from       the source script, empty to auto-detect
+     * @param {string} to         the destination script
+     * @param {object} [options]  transliteration options
+     * @returns {string}          the finished string
      */
-    Sanscript.t = function (data, from, to, options) {
+    Sanscript.t = function (data, from, to, options=null) {
         if (!from) {
             from = Sanscript.detect(data).toLowerCase();
         }
@@ -580,14 +737,23 @@ function exportSanscriptSingleton (global, schemes, devanagariVowelToMarks) {
 
         // Easy way out for "{\m+}", "\", and ".h".
         if (from === "itrans") {
-            data = data.replace(/\{\\m\+\}/g, ".h.N");
+            data = data.replace(/{\\m\+}/g, ".h.N");
             data = data.replace(/\.h/g, "");
             data = data.replace(/\\([^'`_]|$)/g, "##$1##");
         }
-        if (from === "tamil_superscripted") {
+        else if (from === "tamil_superscripted") {
             const pattern = "([" + Object.values(schemes["tamil_superscripted"]["vowel_marks"]).join("") + schemes["tamil_superscripted"]["virama"]["्"] + "॒॑" + "]+)([²³⁴])";
             data = data.replace(new RegExp(pattern, "g"), "$2$1");
             console.error("transliteration from tamil_superscripted not fully implemented!");
+        }
+        else if (from === 'iast' && to === 'devanagari') {
+            data = data.replace(RE_OTHER_AVAGRAHA, "'")
+                .replace(RE_REMAIN_NUM_DOT, (s) => s.replace('.', '##.##'))
+                .replace(RE_REMOVE_LIGATURE, '')
+                .replace(RE_ALTERNATE_PUNC, (s) => (s.length > 1 ? s[0] : '') + '|');
+            if (options.removeDevaAudio) {
+                data = data.replace(/▷/g, '');
+            }
         }
 
         const fromShortcuts = schemes[from]["shortcuts"];
@@ -603,7 +769,7 @@ function exportSanscriptSingleton (global, schemes, devanagariVowelToMarks) {
             }
         }
 
-        let result = "";
+        let result;
         if (map.fromRoman) {
             result = transliterateRoman(data, map, options);
         } else {
@@ -626,9 +792,9 @@ function exportSanscriptSingleton (global, schemes, devanagariVowelToMarks) {
             result = result.replace(new RegExp(pattern, "g"), "$2$1");
         }
 
-        if(typeof options.preferred_alternates[to] == "object") {
+        if (typeof options.preferred_alternates[to] === "object") {
             const keys = Object.keys(options.preferred_alternates[to]);
-            for (let i = 0; i< keys.length; i++)
+            for (let i = 0; i < keys.length; i++)
             {
                 result = result.split(keys[i]).join(options.preferred_alternates[to][keys[i]]);
             }
@@ -637,24 +803,112 @@ function exportSanscriptSingleton (global, schemes, devanagariVowelToMarks) {
         return result;
     };
 
+    // Combine adjacent consonants into consonant cluster
+    // Example: ['pā','n','▷','-na'] → ['pā','▷','-nna']
+    const combineAdjacentConsonants = function (syllables, sy2, options) {
+        for (let i = sy2.length - 2, i0 = i; i >= 0; --i, --i0) {
+            const leftIdx = sy2[i] === '▷' ? i - 1 : i;
+            const left = (sy2[leftIdx] || '').replace(/^-|-$/g, '');
+            const rtIdx = sy2[i + 1] === '▷' ? i + 2 : i + 1;
+            const right = sy2[rtIdx] || '';
+            const rtConIdx = right.search(RE_CONSONANT2);
+            const rtBeginCon = rtConIdx === 0 || rtConIdx === 1 && right[0] === '-';
+            const leftI0 = syllables[i0] === '▷' ? i0 - 1 : i0;
+
+            // If left syllable has only consonant (one character)
+            if (left.length === 1 && RE_CONSONANT1.test(left)) {
+                // And right syllable starts with consonant, then merge left into right syllable
+                if (rtBeginCon && syllables[i0] === sy2[i]) {
+                    sy2[rtIdx] = (rtConIdx > 0 ? '-' : '') + left + right.substring(rtConIdx);
+                    sy2.splice(leftIdx, 1); // remove left
+                    if (syllables[leftI0] === left && RE_END_VOWEL.test(syllables[leftI0 - 1] || '')) {
+                        syllables[leftI0 - 1] += left;
+                        syllables.splice(leftI0, 1);
+                    }
+                    i0 -= leftIdx === i ? 1 : 2; // skip the syllable which sames as left
+                    i -= leftIdx === i ? 1 : 2; // removed at leftIdx, i >= leftIdx
+                    continue;
+                }
+            }
+            // If left syllable ends with vowel
+            else if (options.move_consonant && RE_END_VOWEL.test(left) && rtBeginCon && rtConIdx === 0) {
+                // If right syllable begins with consonant cluster
+                const rType = Sanscript.getAksaraType(right);
+                const rtI0 = syllables[i0 + 1] === '▷' ? i0 + 2 : i0 + 1;
+                if (rType === '2' || rType === '6') {
+                    const leadCon = RE_CONSONANT2.exec(right)[0];
+                    if (syllables[rtI0].indexOf(leadCon) === rtConIdx
+                        && leadCon.length === 1 && /[ṅñṇnmr]/.test(leadCon)
+                        && !/[ñnm][y]|[ṣs][v]/.test(right)) {
+                        syllables[rtI0] = syllables[rtI0].replace(leadCon, '');
+                        syllables[leftI0] += leadCon;
+                        if (!syllables[rtI0]) {
+                            syllables.splice(rtI0, 1);
+                        }
+                    }
+                }
+            }
+
+            if (sy2[i] === '▷') { // left==sy2[i-1], [i-1] processed
+                i--;
+                i0--;
+            }
+        }
+    };
+
     /**
      * A function to transliterate each word, for the benefit of script learners.
      *
-     * @param data
-     * @param from
-     * @param to
-     * @param options
+     * @param {string} data       the string to transliterate
+     * @param {string} from       the source script, empty to auto-detect
+     * @param {string} to         the destination script
+     * @param {object} [options]  transliteration options
+     * @returns {Array[]}         the finished [word, result] array
      */
-    Sanscript.transliterateWordwise = function (data, from, to, options) {
+    Sanscript.transliterateWordwise = function (data, from, to, options=null) {
+        const hasAudio = data.indexOf('▷') >= 0;
         options = options || {};
+        if (hasAudio) {
+            data = data.replace(RE_PUNC_AUDIO_TOGETHER, (s) => ' ' + s)
+                .replace(RE_AUDIO_SPACE_DASH, (s) => s.replace(/\s+/, ''));
+        }
         const words = data.split(/\s+/);
-        const word_tuples = words.map(function (word) {
+        const word_tuples = words.filter((w) => w).map(function (word) {
+            if (options.split_aksara || hasAudio) {
+                const syllables = Sanscript.splitAksara(word);
+                for (let i = syllables.length - 1; i > 0; --i) {
+                    // The end consonant share the same syllable as the preceding vowel
+                    if (syllables[i].length === 1 && RE_CONSONANT1.test(syllables[i]) &&
+                        RE_END_VOWEL.test(syllables[i - 1]) && isConsonantAtEnd(syllables, i)) {
+                        syllables[i - 1] += syllables[i];
+                        syllables.splice(i, 1);
+                    }
+                }
+
+                const sy2 = syllables.slice(); // syllables for conversion target
+                combineAdjacentConsonants(syllables, sy2, options);
+
+                const result = sy2.map((aksara) => Sanscript.t(aksara, from, to, options));
+                // Separate each aksara with tab
+                return [syllables.join(options.split_aksara ? '\t' : ''),
+                    result.join(options.split_aksara ? '\t' : '')];
+            }
             const result = Sanscript.t(word, from, to, options);
             return [word, result];
         });
-        return word_tuples;
+        return word_tuples.filter((t) => t[0].length);
     };
 
+    /**
+     * Transliterate IAST string to Devanagari
+     *
+     * @param {string} data       the string to transliterate
+     * @param {object} [options]  transliteration options
+     */
+    Sanscript.iastToDevanagari = function (data, options=null) {
+        options = Object.assign({split_aksara : true, move_consonant : true}, options || {});
+        return Sanscript.transliterateWordwise(data, 'iast', 'devanagari', options);
+    };
 
 
     // Now that Sanscript is fully defined, we now safely export it for use elsewhere.
